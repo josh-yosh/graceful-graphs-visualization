@@ -4,6 +4,45 @@ use std::hash::{Hash, Hasher};
 
 type Tree = UnGraph<usize, usize>;
 
+/// Counts unlabeled, unrooted trees using Otter's exact formula.
+/// Returns `None` if an intermediate calculation exceeds `u128`.
+/// There is no nonempty tree on zero vertices.
+///
+/// Reference: https://graph-tool.skewed.de/static/docs/stable/autosummary/graph_tool.generation.count_nonisomorphic_trees.html
+pub fn count_trees(n: usize) -> Option<u128> {
+    if n == 0 {
+        return Some(0);
+    }
+
+    let mut rooted = vec![0_u128; n + 1];
+    rooted[1] = 1;
+    for m in 2..=n {
+        let mut sum = 0_u128;
+        for k in 1..m {
+            let mut divisor_sum = 0_u128;
+            for (d, &count) in rooted.iter().enumerate().take(k + 1).skip(1) {
+                if k.is_multiple_of(d) {
+                    divisor_sum = divisor_sum.checked_add((d as u128).checked_mul(count)?)?;
+                }
+            }
+            sum = sum.checked_add(divisor_sum.checked_mul(rooted[m - k])?)?;
+        }
+        rooted[m] = sum / (m - 1) as u128;
+    }
+
+    // Add the even-n correction before subtraction to avoid unsigned underflow.
+    let mut total = rooted[n];
+    if n.is_multiple_of(2) {
+        let middle = rooted[n / 2];
+        let correction = middle.checked_mul(middle.checked_add(1)?)? / 2;
+        total = total.checked_add(correction)?;
+    }
+    for j in 1..=n / 2 {
+        total = total.checked_sub(rooted[j].checked_mul(rooted[n - j])?)?;
+    }
+    Some(total)
+}
+
 // Tuple fields: .0 is the graph; .1 is its canonical shape encoding.
 // Keep both private so the graph and its encoding stay consistent.
 #[derive(Clone)]
@@ -93,6 +132,27 @@ mod tests {
     use petgraph::algo::{connected_components, is_isomorphic};
 
     #[test]
+    fn otter_counts_match_known_tree_counts() {
+        let expected = [
+            0, 1, 1, 1, 2, 3, 6, 11, 23, 47, 106, 235, 551, 1301, 3159, 7741, 19320, 48629, 123867,
+            317955, 823065,
+        ];
+        for (n, count) in expected.into_iter().enumerate() {
+            assert_eq!(count_trees(n), Some(count), "wrong Otter count for n={n}");
+        }
+    }
+
+    #[test]
+    fn otter_count_reports_overflow() {
+        assert_eq!(count_trees(200), None);
+    }
+
+    #[test]
+    fn otter_count_matches_generation_at_viewer_limit() {
+        assert_eq!(count_trees(12), Some(generate_trees(12).len() as u128));
+    }
+
+    #[test]
     fn equality_ignores_indices_and_weights_but_distinguishes_shapes() {
         let path = Tree::from_edges([(0, 1, 1), (1, 2, 1), (2, 3, 1)]);
         let mut relabeled_path = Tree::from_edges([(2, 0, 7), (0, 3, 7), (3, 1, 7)]);
@@ -112,6 +172,7 @@ mod tests {
         for (n, expected) in (1..=8).zip([1, 1, 1, 2, 3, 6, 11, 23]) {
             let trees = generate_trees(n);
             assert_eq!(trees.len(), expected, "wrong count for n={n}");
+            assert_eq!(count_trees(n), Some(trees.len() as u128));
 
             for (i, tree) in trees.iter().enumerate() {
                 assert_eq!(tree.node_count(), n);
