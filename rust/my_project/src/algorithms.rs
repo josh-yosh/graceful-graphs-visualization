@@ -1,0 +1,124 @@
+use petgraph::graph::{NodeIndex, UnGraph};
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+
+type Tree = UnGraph<usize, usize>;
+
+// Tuple fields: .0 is the graph; .1 is its canonical shape encoding.
+// Keep both private so the graph and its encoding stay consistent.
+#[derive(Clone)]
+struct TreeShape(Tree, String);
+
+impl TreeShape {
+    fn new(tree: Tree) -> Self {
+        let encoding = canonical_tree_encoding(&tree);
+        Self(tree, encoding)
+    }
+}
+
+impl PartialEq for TreeShape {
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1
+    }
+}
+
+impl Eq for TreeShape {}
+
+impl Hash for TreeShape {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.1.hash(state);
+    }
+}
+
+// Requires a connected, undirected tree without cycles.
+// Sort child encodings, then choose the minimum over every possible root.
+// Node indices and node/edge weights do not affect the result.
+fn canonical_tree_encoding(tree: &Tree) -> String {
+    fn rooted_encoding(tree: &Tree, node: NodeIndex, parent: Option<NodeIndex>) -> String {
+        let mut children: Vec<String> = tree
+            .neighbors(node)
+            .filter(|&neighbor| Some(neighbor) != parent)
+            .map(|neighbor| rooted_encoding(tree, neighbor, Some(node)))
+            .collect();
+
+        children.sort_unstable();
+        format!("({})", children.concat())
+    }
+
+    tree.node_indices()
+        .map(|root| rooted_encoding(tree, root, None))
+        .min()
+        .unwrap_or_default()
+}
+
+fn next_generation(current: &[Tree]) -> Vec<Tree> {
+    let mut new_generation: HashSet<TreeShape> = HashSet::new();
+
+    for tree in current {
+        for node in tree.node_indices() {
+            let mut new_tree = tree.clone();
+            let new_node = new_tree.add_node(new_tree.node_count());
+            new_tree.add_edge(node, new_node, 1);
+            new_generation.insert(TreeShape::new(new_tree));
+        }
+    }
+
+    new_generation
+        .into_iter()
+        .map(|wrapped| wrapped.0)
+        .collect()
+}
+
+/// Generates one representative of each tree shape with exactly `n` vertices.
+///
+/// # Panics
+/// Panics if `n` is zero.
+pub fn generate_trees(n: usize) -> Vec<Tree> {
+    assert!(n > 0, "n must be at least 1");
+
+    let mut base_graph = Tree::new_undirected();
+    base_graph.add_node(0);
+    let mut trees = vec![base_graph];
+
+    for _ in 1..n {
+        trees = next_generation(&trees);
+    }
+
+    trees
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use petgraph::algo::{connected_components, is_isomorphic};
+
+    #[test]
+    fn equality_ignores_indices_and_weights_but_distinguishes_shapes() {
+        let path = Tree::from_edges([(0, 1, 1), (1, 2, 1), (2, 3, 1)]);
+        let mut relabeled_path = Tree::from_edges([(2, 0, 7), (0, 3, 7), (3, 1, 7)]);
+        for weight in relabeled_path.node_weights_mut() {
+            *weight = 99;
+        }
+        let star = Tree::from_edges([(0, 1, 1), (0, 2, 1), (0, 3, 1)]);
+
+        let mut shapes = HashSet::new();
+        assert!(shapes.insert(TreeShape::new(path)));
+        assert!(!shapes.insert(TreeShape::new(relabeled_path)));
+        assert!(shapes.insert(TreeShape::new(star)));
+    }
+
+    #[test]
+    fn generates_all_small_tree_shapes_once() {
+        for (n, expected) in (1..=8).zip([1, 1, 1, 2, 3, 6, 11, 23]) {
+            let trees = generate_trees(n);
+            assert_eq!(trees.len(), expected, "wrong count for n={n}");
+
+            for (i, tree) in trees.iter().enumerate() {
+                assert_eq!(tree.node_count(), n);
+                assert_eq!(tree.edge_count(), n - 1);
+                assert_eq!(connected_components(tree), 1);
+                assert!(trees[..i].iter().all(|other| !is_isomorphic(tree, other)));
+            }
+        }
+    }
+}

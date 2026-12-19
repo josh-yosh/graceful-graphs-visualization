@@ -1,23 +1,14 @@
-use eframe::egui;
+mod algorithms;
+mod gui;
 
-#[derive(Default)]
-struct GraphApp {
+fn main() -> eframe::Result<()> {
+    let trees = algorithms::generate_trees(5); // Generate 5 trees
 
-}
-
-impl eframe::App for GraphApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Hello, World!");
-        });
-    }
-}
-
-
-fn main() -> eframe::Result {
     eframe::run_native(
         "Graph App",
-        Default::default(),
-        Box::new(|_cc| Ok(Box::new(GraphApp::default()))),
+        eframe::NativeOptions::default(),
+        Box::new(move |_cc| {
+            Ok(Box::new(gui::GraphApp::new(trees)))
+    }),
     )
 }
