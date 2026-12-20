@@ -108,7 +108,43 @@ fn next_generation(current: &[Tree]) -> Vec<Tree> {
         .collect()
 }
 
+// Height counts edges from the same root used by the visualization.
+// Every node at maximum depth is a leaf in a rooted tree.
+fn tree_height_and_leaves(tree: &Tree) -> (usize, usize) {
+    let Some(root) = tree
+        .node_indices()
+        .find(|&node| tree[node] == 0)
+        .or_else(|| tree.node_indices().next())
+    else {
+        return (0, 0);
+    };
+
+    let mut visited = HashSet::from([root]);
+    let mut pending = vec![(root, 0)];
+    let mut height = 0;
+    let mut leaves_at_height = 0;
+
+    while let Some((node, depth)) = pending.pop() {
+        if depth > height {
+            height = depth;
+            leaves_at_height = 1;
+        } else if depth == height {
+            leaves_at_height += 1;
+        }
+
+        for neighbor in tree.neighbors(node) {
+            if visited.insert(neighbor) {
+                pending.push((neighbor, depth + 1));
+            }
+        }
+    }
+
+    (height, leaves_at_height)
+}
+
 /// Generates one representative of each tree shape with exactly `n` vertices.
+/// Ordered by height from node 0, then by leaf count on the highest layer,
+/// both ascending. Height is measured in edges, so a single node has height 0.
 ///
 /// # Panics
 /// Panics if `n` is zero.
@@ -123,6 +159,7 @@ pub fn generate_trees(n: usize) -> Vec<Tree> {
         trees = next_generation(&trees);
     }
 
+    trees.sort_by_cached_key(tree_height_and_leaves);
     trees
 }
 
@@ -130,6 +167,36 @@ pub fn generate_trees(n: usize) -> Vec<Tree> {
 mod tests {
     use super::*;
     use petgraph::algo::{connected_components, is_isomorphic};
+
+    #[test]
+    fn sorts_by_height_then_leaves_at_maximum_depth() {
+        let make_tree = |edges: &[(usize, usize)]| {
+            let mut tree = Tree::new_undirected();
+            let nodes: Vec<_> = (0..5).map(|label| tree.add_node(label)).collect();
+            for &(a, b) in edges {
+                tree.add_edge(nodes[a], nodes[b], 1);
+            }
+            tree
+        };
+
+        let fewer_leaves = make_tree(&[(0, 1), (0, 2), (0, 3), (1, 4)]);
+        let more_leaves = make_tree(&[(0, 1), (0, 2), (1, 3), (2, 4)]);
+        let taller = make_tree(&[(0, 1), (1, 2), (2, 3), (3, 4)]);
+        assert_eq!(tree_height_and_leaves(&fewer_leaves), (2, 1));
+        assert_eq!(tree_height_and_leaves(&more_leaves), (2, 2));
+        assert_eq!(tree_height_and_leaves(&taller), (4, 1));
+
+        let mut trees = vec![taller, more_leaves, fewer_leaves];
+        trees.sort_by_cached_key(tree_height_and_leaves);
+        let keys: Vec<_> = trees.iter().map(tree_height_and_leaves).collect();
+        assert_eq!(keys, [(2, 1), (2, 2), (4, 1)]);
+
+        let generated_keys: Vec<_> = generate_trees(8)
+            .iter()
+            .map(tree_height_and_leaves)
+            .collect();
+        assert!(generated_keys.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
 
     #[test]
     fn otter_counts_match_known_tree_counts() {
