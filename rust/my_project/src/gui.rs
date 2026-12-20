@@ -8,6 +8,7 @@ pub struct GraphApp {
     total_trees: Option<u128>,
     graphs: Vec<UnGraph<usize, usize>>,
     selected: usize,
+    selected_input: String,
 }
 
 impl GraphApp {
@@ -18,6 +19,7 @@ impl GraphApp {
             total_trees: count_trees(vertex_count),
             graphs: generate_trees(vertex_count),
             selected: 0,
+            selected_input: "1".to_owned(),
         }
     }
 }
@@ -40,6 +42,7 @@ impl eframe::App for GraphApp {
                     self.total_trees = count_trees(self.vertex_count);
                     self.graphs = generate_trees(self.vertex_count);
                     self.selected = 0;
+                    self.selected_input = "1".to_owned();
                 }
             });
             let total = self.total_trees.map_or_else(
@@ -58,17 +61,35 @@ impl eframe::App for GraphApp {
             ui.horizontal(|ui| {
                 if ui.button("Previous").clicked() {
                     self.selected = self.selected.saturating_sub(1);
+                    self.selected_input = (self.selected + 1).to_string();
                 }
 
-                ui.label(format!(
-                    "Graph {} of {}",
-                    self.selected + 1,
-                    self.graphs.len(),
-                ));
+                ui.label("Graph");
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut self.selected_input)
+                        .desired_width(65.0)
+                        .hint_text("Number"),
+                );
+                input.clone().on_hover_text("Type a graph number to jump directly to that tree.");
+                let graph_number = self.selected_input.trim().parse::<usize>().ok()
+                    .filter(|&number| (1..=self.graphs.len()).contains(&number));
+                if input.changed() {
+                    if let Some(number) = graph_number {
+                        self.selected = number - 1;
+                    }
+                }
+                ui.label(format!("of {}", self.graphs.len()));
+                if graph_number.is_none() && !self.selected_input.is_empty() {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("Enter 1–{}", self.graphs.len()),
+                    );
+                }
 
                 if ui.button("Next").clicked() {
                     self.selected =
                         (self.selected + 1).min(self.graphs.len() - 1);
+                    self.selected_input = (self.selected + 1).to_string();
                 }
             });
 

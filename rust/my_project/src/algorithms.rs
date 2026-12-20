@@ -1,4 +1,5 @@
 use petgraph::graph::{NodeIndex, UnGraph};
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
@@ -142,9 +143,22 @@ fn tree_height_and_leaves(tree: &Tree) -> (usize, usize) {
     (height, leaves_at_height)
 }
 
+fn tree_sort_key(tree: &Tree) -> (usize, usize, Reverse<Vec<usize>>) {
+    let (height, leaves_at_height) = tree_height_and_leaves(tree);
+    let mut degrees: Vec<_> = tree
+        .node_indices()
+        .map(|node| tree.neighbors(node).count())
+        .collect();
+    degrees.sort_unstable_by(|a, b| b.cmp(a));
+
+    // Compare the largest degrees first, placing higher degrees earlier.
+    (height, leaves_at_height, Reverse(degrees))
+}
+
 /// Generates one representative of each tree shape with exactly `n` vertices.
 /// Ordered by height from node 0, then by leaf count on the highest layer,
-/// both ascending. Height is measured in edges, so a single node has height 0.
+/// both ascending, then by descending degree sequence (higher degrees first).
+/// Height is measured in edges, so a single node has height 0.
 ///
 /// # Panics
 /// Panics if `n` is zero.
@@ -159,7 +173,7 @@ pub fn generate_trees(n: usize) -> Vec<Tree> {
         trees = next_generation(&trees);
     }
 
-    trees.sort_by_cached_key(tree_height_and_leaves);
+    trees.sort_by_cached_key(tree_sort_key);
     trees
 }
 
@@ -167,6 +181,31 @@ pub fn generate_trees(n: usize) -> Vec<Tree> {
 mod tests {
     use super::*;
     use petgraph::algo::{connected_components, is_isomorphic};
+
+    #[test]
+    fn degree_tie_breaker_places_higher_degrees_first() {
+        let make_tree = |edges: &[(usize, usize)]| {
+            let mut tree = Tree::new_undirected();
+            let nodes: Vec<_> = (0..8).map(|label| tree.add_node(label)).collect();
+            for &(a, b) in edges {
+                tree.add_edge(nodes[a], nodes[b], 1);
+            }
+            tree
+        };
+        let higher_degrees = make_tree(&[(0, 1), (0, 2), (1, 3), (1, 4), (1, 5), (2, 6), (6, 7)]);
+        let lower_degrees = make_tree(&[(0, 1), (0, 2), (1, 3), (1, 4), (2, 5), (2, 6), (6, 7)]);
+        assert_eq!(tree_height_and_leaves(&higher_degrees), (3, 1));
+        assert_eq!(tree_height_and_leaves(&lower_degrees), (3, 1));
+        assert!(tree_sort_key(&higher_degrees) < tree_sort_key(&lower_degrees));
+
+        let mut trees = vec![lower_degrees, higher_degrees];
+        trees.sort_by_cached_key(tree_sort_key);
+        assert_eq!(tree_sort_key(&trees[0]).2.0, [4, 2, 2, 2, 1, 1, 1, 1]);
+        assert_eq!(tree_sort_key(&trees[1]).2.0, [3, 3, 2, 2, 1, 1, 1, 1]);
+
+        let keys: Vec<_> = generate_trees(8).iter().map(tree_sort_key).collect();
+        assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
 
     #[test]
     fn sorts_by_height_then_leaves_at_maximum_depth() {
