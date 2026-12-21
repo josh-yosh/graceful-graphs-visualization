@@ -1,25 +1,96 @@
-use crate::algorithms::{count_trees, generate_trees};
+use crate::algorithms::{
+    TreeCache, TreeProgress, count_trees, generate_trees_cached_with_progress,
+};
 use eframe::egui;
 use petgraph::graph::{NodeIndex, UnGraph};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+const MAX_VERTICES: usize = 20;
+
+type GenerationResult = (TreeCache, Vec<UnGraph<usize, usize>>);
+
+struct GenerationJob {
+    result: mpsc::Receiver<GenerationResult>,
+    progress: Arc<Mutex<TreeProgress>>,
+}
 
 pub struct GraphApp {
     vertex_count: usize,
     total_trees: Option<u128>,
     graphs: Vec<UnGraph<usize, usize>>,
+    tree_cache: Option<TreeCache>,
+    generation: Option<GenerationJob>,
+    generation_error: Option<String>,
     selected: usize,
     selected_input: String,
 }
 
 impl GraphApp {
     pub fn new(vertex_count: usize) -> Self {
-        let vertex_count = vertex_count.clamp(1, 12);
+        let vertex_count = vertex_count.clamp(1, MAX_VERTICES);
         Self {
             vertex_count,
             total_trees: count_trees(vertex_count),
-            graphs: generate_trees(vertex_count),
+            graphs: Vec::new(),
+            tree_cache: None,
+            generation: None,
+            generation_error: None,
             selected: 0,
             selected_input: "1".to_owned(),
+        }
+    }
+
+    fn start_generation(&mut self) {
+        let cache = self.tree_cache.take();
+        let vertices = self.vertex_count;
+        let progress = Arc::new(Mutex::new(TreeProgress::Loading));
+        let worker_progress = Arc::clone(&progress);
+        let (sender, result) = mpsc::channel();
+        self.generation_error = None;
+        self.generation = Some(GenerationJob { result, progress });
+
+        std::thread::spawn(move || {
+            let mut cache = cache.unwrap_or_else(|| {
+                TreeCache::open_deferred(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/trees-v1.txt"),
+                )
+            });
+            let mut last_update = Instant::now();
+            let graphs = generate_trees_cached_with_progress(vertices, &mut cache, &mut |update| {
+                let important = match &update {
+                    TreeProgress::Generating {
+                        completed, total, ..
+                    } => *completed == 0 || completed == total,
+                    _ => true,
+                };
+                if important || last_update.elapsed() >= Duration::from_millis(50) {
+                    *worker_progress.lock().unwrap() = update;
+                    last_update = Instant::now();
+                }
+            });
+            let _ = sender.send((cache, graphs));
+        });
+    }
+
+    fn poll_generation(&mut self) {
+        let Some(job) = &self.generation else {
+            return;
+        };
+        match job.result.try_recv() {
+            Ok((cache, graphs)) => {
+                self.tree_cache = Some(cache);
+                self.graphs = graphs;
+                self.selected = 0;
+                self.selected_input = "1".to_owned();
+                self.generation = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.generation = None;
+                self.generation_error = Some("Tree computation stopped unexpectedly.".to_owned());
+            }
         }
     }
 }
@@ -32,17 +103,19 @@ impl Default for GraphApp {
 
 impl eframe::App for GraphApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_generation();
+        if self.graphs.is_empty() && self.generation.is_none() && self.generation_error.is_none() {
+            self.start_generation();
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Vertices:");
-                if ui.add(egui::DragValue::new(&mut self.vertex_count).range(1..=12))
-                    .on_hover_text("Choose 1–12 vertices. Generating every tree becomes expensive at larger sizes.")
+                if ui.add_enabled(self.generation.is_none(), egui::DragValue::new(&mut self.vertex_count).range(1..=MAX_VERTICES))
+                    .on_hover_text("Choose 1–20 vertices. Generating every tree becomes expensive at larger sizes.")
                     .changed()
                 {
                     self.total_trees = count_trees(self.vertex_count);
-                    self.graphs = generate_trees(self.vertex_count);
-                    self.selected = 0;
-                    self.selected_input = "1".to_owned();
+                    self.start_generation();
                 }
             });
             let total = self.total_trees.map_or_else(
@@ -52,6 +125,40 @@ impl eframe::App for GraphApp {
             ui.label(format!("Total possible trees: {total}"))
                 .on_hover_text("Exact count of unlabeled, unrooted tree shapes using Otter’s formula. Isomorphic trees count once.");
             ui.separator();
+
+            if let Some(job) = &self.generation {
+                let progress = job.progress.lock().unwrap().clone();
+                match progress {
+                    TreeProgress::Generating { vertices, completed, total } => {
+                        let fraction = completed as f32 / total.max(1) as f32;
+                        ui.add(egui::ProgressBar::new(fraction).show_percentage().text(format!(
+                            "Building {vertices}-vertex trees: {completed} / {total} attachments"
+                        )));
+                    }
+                    phase => {
+                        let message = match phase {
+                            TreeProgress::Loading => "Loading cached trees…",
+                            TreeProgress::Saving => "Saving tree cache…",
+                            _ => "Sorting trees…",
+                        };
+                        ui.horizontal(|ui| { ui.spinner(); ui.label(message); });
+                    }
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+
+            if let Some(error) = &self.generation_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                if ui.button("Retry computation").clicked() {
+                    self.start_generation();
+                    return;
+                }
+            }
+
+            if let Some(error) = self.tree_cache.as_ref().and_then(TreeCache::disk_error) {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
 
             if self.graphs.is_empty() {
                 ui.label("No graphs generated.");
