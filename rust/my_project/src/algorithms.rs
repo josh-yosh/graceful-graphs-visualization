@@ -174,8 +174,34 @@ fn tree_height_and_leaves(tree: &Tree) -> (usize, usize) {
     (height, leaves_at_height)
 }
 
+// Two traversals find a longest path in a tree, independent of node labels.
+fn tree_diameter(tree: &Tree) -> usize {
+    fn farthest(tree: &Tree, start: NodeIndex) -> (NodeIndex, usize) {
+        let mut visited = HashSet::from([start]);
+        let mut pending = vec![(start, 0)];
+        let mut result = (start, 0);
+        while let Some((node, distance)) = pending.pop() {
+            if distance > result.1 {
+                result = (node, distance);
+            }
+            for neighbor in tree.neighbors(node) {
+                if visited.insert(neighbor) {
+                    pending.push((neighbor, distance + 1));
+                }
+            }
+        }
+        result
+    }
+
+    let Some(start) = tree.node_indices().next() else {
+        return 0;
+    };
+    let (endpoint, _) = farthest(tree, start);
+    farthest(tree, endpoint).1
+}
+
 fn tree_sort_key(tree: &Tree) -> (usize, usize, Reverse<Vec<usize>>) {
-    let (height, leaves_at_height) = tree_height_and_leaves(tree);
+    let (_, leaves_at_height) = tree_height_and_leaves(tree);
     let mut degrees: Vec<_> = tree
         .node_indices()
         .map(|node| tree.neighbors(node).count())
@@ -183,13 +209,13 @@ fn tree_sort_key(tree: &Tree) -> (usize, usize, Reverse<Vec<usize>>) {
     degrees.sort_unstable_by(|a, b| b.cmp(a));
 
     // Compare the largest degrees first, placing higher degrees earlier.
-    (height, leaves_at_height, Reverse(degrees))
+    (tree_diameter(tree), leaves_at_height, Reverse(degrees))
 }
 
 /// Generates one representative of each tree shape with exactly `n` vertices.
-/// Ordered by height from node 0, then by leaf count on the highest layer,
+/// Ordered by diameter, then by leaf count on the highest layer from node 0,
 /// both ascending, then by descending degree sequence (higher degrees first).
-/// Height is measured in edges, so a single node has height 0.
+/// Diameter is measured in edges, so a single node has diameter 0.
 ///
 /// # Panics
 /// Panics if `n` is zero.
@@ -268,6 +294,36 @@ pub fn generate_trees_cached_with_progress(
 mod tests {
     use super::*;
     use petgraph::algo::{connected_components, is_isomorphic};
+
+    #[test]
+    fn diameter_places_paths_last_even_when_root_is_in_the_middle() {
+        let make_tree = |edges: &[(usize, usize)]| {
+            let mut tree = Tree::new_undirected();
+            let nodes: Vec<_> = (0..5).map(|label| tree.add_node(label)).collect();
+            for &(a, b) in edges {
+                tree.add_edge(nodes[a], nodes[b], 1);
+            }
+            tree
+        };
+        let path = make_tree(&[(0, 1), (1, 2), (0, 3), (3, 4)]);
+        let branching = make_tree(&[(0, 1), (1, 2), (2, 3), (2, 4)]);
+        assert_eq!(tree_height_and_leaves(&path).0, 2);
+        assert_eq!(tree_height_and_leaves(&branching).0, 3);
+        assert_eq!(tree_diameter(&path), 4);
+        assert_eq!(tree_diameter(&branching), 3);
+        assert!(tree_sort_key(&branching) < tree_sort_key(&path));
+        assert_eq!(tree_diameter(&Tree::new_undirected()), 0);
+
+        for n in 1..=8 {
+            let trees = generate_trees(n);
+            let last = trees.last().unwrap();
+            assert_eq!(tree_diameter(last), n - 1);
+            assert!(
+                last.node_indices()
+                    .all(|node| last.neighbors(node).count() <= 2)
+            );
+        }
+    }
 
     #[test]
     fn reports_attachment_progress_and_skips_generation_on_cache_hits() {
@@ -424,10 +480,7 @@ mod tests {
         let keys: Vec<_> = trees.iter().map(tree_height_and_leaves).collect();
         assert_eq!(keys, [(2, 1), (2, 2), (4, 1)]);
 
-        let generated_keys: Vec<_> = generate_trees(8)
-            .iter()
-            .map(tree_height_and_leaves)
-            .collect();
+        let generated_keys: Vec<_> = generate_trees(8).iter().map(tree_sort_key).collect();
         assert!(generated_keys.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 
