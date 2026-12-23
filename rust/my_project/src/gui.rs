@@ -1,3 +1,5 @@
+mod workspace;
+
 use crate::algorithms::{
     TreeCache, TreeProgress, count_trees, generate_trees_cached_with_progress,
 };
@@ -9,6 +11,25 @@ use std::time::{Duration, Instant};
 
 const MAX_VERTICES: usize = 20;
 
+// Add future screens here, then provide their rendering in the dispatch below.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AppTab {
+    #[default]
+    GeneratedTrees,
+    LabelingWorkspace,
+}
+
+impl AppTab {
+    const ALL: [Self; 2] = [Self::GeneratedTrees, Self::LabelingWorkspace];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::GeneratedTrees => "Generated trees",
+            Self::LabelingWorkspace => "Labeling workspace",
+        }
+    }
+}
+
 type GenerationResult = (TreeCache, Vec<UnGraph<usize, usize>>);
 
 struct GenerationJob {
@@ -17,6 +38,8 @@ struct GenerationJob {
 }
 
 pub struct GraphApp {
+    active_tab: AppTab,
+    workspace: workspace::LabelingWorkspace,
     vertex_count: usize,
     total_trees: Option<u128>,
     graphs: Vec<UnGraph<usize, usize>>,
@@ -31,6 +54,8 @@ impl GraphApp {
     pub fn new(vertex_count: usize) -> Self {
         let vertex_count = vertex_count.clamp(1, MAX_VERTICES);
         Self {
+            active_tab: AppTab::default(),
+            workspace: workspace::LabelingWorkspace::default(),
             vertex_count,
             total_trees: count_trees(vertex_count),
             graphs: Vec::new(),
@@ -104,11 +129,37 @@ impl Default for GraphApp {
 impl eframe::App for GraphApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_generation();
+        if self.generation.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
         if self.graphs.is_empty() && self.generation.is_none() && self.generation_error.is_none() {
             self.start_generation();
         }
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
+                for tab in AppTab::ALL {
+                    ui.selectable_value(&mut self.active_tab, tab, tab.title());
+                }
+            });
+            ui.separator();
+            match self.active_tab {
+                AppTab::GeneratedTrees => self.generated_trees_ui(ui),
+                AppTab::LabelingWorkspace => {
+                    if self
+                        .workspace
+                        .ui(ui, &self.graphs, self.generation.is_some())
+                    {
+                        self.active_tab = AppTab::GeneratedTrees;
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl GraphApp {
+    fn generated_trees_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
                 ui.label("Vertices:");
                 if ui.add_enabled(self.generation.is_none(), egui::DragValue::new(&mut self.vertex_count).range(1..=MAX_VERTICES))
                     .on_hover_text("Choose 1–20 vertices. Generating every tree becomes expensive at larger sizes.")
@@ -118,90 +169,106 @@ impl eframe::App for GraphApp {
                     self.start_generation();
                 }
             });
-            let total = self.total_trees.map_or_else(
-                || "Count exceeds supported precision".to_owned(),
-                |count| count.to_string(),
-            );
-            ui.label(format!("Total possible trees: {total}"))
+        let total = self.total_trees.map_or_else(
+            || "Count exceeds supported precision".to_owned(),
+            |count| count.to_string(),
+        );
+        ui.label(format!("Total possible trees: {total}"))
                 .on_hover_text("Exact count of unlabeled, unrooted tree shapes using Otter’s formula. Isomorphic trees count once.");
-            ui.separator();
+        ui.separator();
 
-            if let Some(job) = &self.generation {
-                let progress = job.progress.lock().unwrap().clone();
-                match progress {
-                    TreeProgress::Generating { vertices, completed, total } => {
-                        let fraction = completed as f32 / total.max(1) as f32;
-                        ui.add(egui::ProgressBar::new(fraction).show_percentage().text(format!(
+        if let Some(job) = &self.generation {
+            let progress = job.progress.lock().unwrap().clone();
+            match progress {
+                TreeProgress::Generating {
+                    vertices,
+                    completed,
+                    total,
+                } => {
+                    let fraction = completed as f32 / total.max(1) as f32;
+                    ui.add(egui::ProgressBar::new(fraction).show_percentage().text(format!(
                             "Building {vertices}-vertex trees: {completed} / {total} attachments"
                         )));
-                    }
-                    phase => {
-                        let message = match phase {
-                            TreeProgress::Loading => "Loading cached trees…",
-                            TreeProgress::Saving => "Saving tree cache…",
-                            _ => "Sorting trees…",
-                        };
-                        ui.horizontal(|ui| { ui.spinner(); ui.label(message); });
-                    }
                 }
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                phase => {
+                    let message = match phase {
+                        TreeProgress::Loading => "Loading cached trees…",
+                        TreeProgress::Saving => "Saving tree cache…",
+                        _ => "Sorting trees…",
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(message);
+                    });
+                }
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+
+        if let Some(error) = &self.generation_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            if ui.button("Retry computation").clicked() {
+                self.start_generation();
                 return;
             }
+        }
 
-            if let Some(error) = &self.generation_error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                if ui.button("Retry computation").clicked() {
-                    self.start_generation();
-                    return;
+        if let Some(error) = self.tree_cache.as_ref().and_then(TreeCache::disk_error) {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+
+        if self.graphs.is_empty() {
+            ui.label("No graphs generated.");
+            return;
+        }
+
+        ui.horizontal(|ui| {
+            if ui.button("Previous").clicked() {
+                self.selected = self.selected.saturating_sub(1);
+                self.selected_input = (self.selected + 1).to_string();
+            }
+
+            ui.label("Graph");
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut self.selected_input)
+                    .desired_width(65.0)
+                    .hint_text("Number"),
+            );
+            input
+                .clone()
+                .on_hover_text("Type a graph number to jump directly to that tree.");
+            let graph_number = self
+                .selected_input
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|&number| (1..=self.graphs.len()).contains(&number));
+            if input.changed() {
+                if let Some(number) = graph_number {
+                    self.selected = number - 1;
                 }
             }
-
-            if let Some(error) = self.tree_cache.as_ref().and_then(TreeCache::disk_error) {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-
-            if self.graphs.is_empty() {
-                ui.label("No graphs generated.");
-                return;
-            }
-
-            ui.horizontal(|ui| {
-                if ui.button("Previous").clicked() {
-                    self.selected = self.selected.saturating_sub(1);
-                    self.selected_input = (self.selected + 1).to_string();
-                }
-
-                ui.label("Graph");
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut self.selected_input)
-                        .desired_width(65.0)
-                        .hint_text("Number"),
+            ui.label(format!("of {}", self.graphs.len()));
+            if graph_number.is_none() && !self.selected_input.is_empty() {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("Enter 1–{}", self.graphs.len()),
                 );
-                input.clone().on_hover_text("Type a graph number to jump directly to that tree.");
-                let graph_number = self.selected_input.trim().parse::<usize>().ok()
-                    .filter(|&number| (1..=self.graphs.len()).contains(&number));
-                if input.changed() {
-                    if let Some(number) = graph_number {
-                        self.selected = number - 1;
-                    }
-                }
-                ui.label(format!("of {}", self.graphs.len()));
-                if graph_number.is_none() && !self.selected_input.is_empty() {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        format!("Enter 1–{}", self.graphs.len()),
-                    );
-                }
+            }
 
-                if ui.button("Next").clicked() {
-                    self.selected =
-                        (self.selected + 1).min(self.graphs.len() - 1);
-                    self.selected_input = (self.selected + 1).to_string();
-                }
-            });
-
-            display_graph(ui, &self.graphs[self.selected]);
+            if ui.button("Next").clicked() {
+                self.selected = (self.selected + 1).min(self.graphs.len() - 1);
+                self.selected_input = (self.selected + 1).to_string();
+            }
         });
+
+        if ui.button("Copy tree to labeling workspace").clicked() {
+            self.workspace
+                .add(&self.graphs[self.selected], self.selected + 1);
+            self.active_tab = AppTab::LabelingWorkspace;
+        }
+        display_graph(ui, &self.graphs[self.selected], false);
     }
 }
 
@@ -219,7 +286,7 @@ fn draw_node(painter: &egui::Painter, center: egui::Pos2, radius: f32, label: &s
     );
 }
 
-fn display_graph(ui: &mut egui::Ui, graph: &UnGraph<usize, usize>) {
+fn display_graph(ui: &mut egui::Ui, graph: &UnGraph<usize, usize>, show_edge_values: bool) {
     use petgraph::visit::EdgeRef;
 
     let (response, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::hover());
@@ -231,6 +298,27 @@ fn display_graph(ui: &mut egui::Ui, graph: &UnGraph<usize, usize>) {
             [positions[&edge.source()], positions[&edge.target()]],
             egui::Stroke::new(2.0, egui::Color32::GRAY),
         );
+    }
+
+    if show_edge_values {
+        // Graceful edge values are the absolute differences of endpoint labels.
+        // Draw badges after all edges so crossing lines cannot obscure the text.
+        for edge in graph.edge_references() {
+            let midpoint = positions[&edge.source()].lerp(positions[&edge.target()], 0.5);
+            let value = graph[edge.source()].abs_diff(graph[edge.target()]);
+            let text = painter.layout_no_wrap(
+                value.to_string(),
+                egui::FontId::proportional(14.0),
+                ui.visuals().text_color(),
+            );
+            let badge = egui::Rect::from_center_size(midpoint, text.size() + egui::vec2(10.0, 6.0));
+            painter.rect_filled(badge, 4.0, ui.visuals().panel_fill);
+            painter.galley(
+                midpoint - text.size() / 2.0,
+                text,
+                ui.visuals().text_color(),
+            );
+        }
     }
 
     for node in graph.node_indices() {
