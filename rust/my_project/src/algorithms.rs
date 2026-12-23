@@ -9,6 +9,119 @@ mod disk_cache;
 
 type Tree = UnGraph<usize, usize>;
 
+/// Checks the current labeling, without searching for another labeling.
+pub fn validate_graceful_labeling(tree: &Tree) -> Result<(), &'static str> {
+    use petgraph::visit::EdgeRef;
+    if tree.node_count() == 0
+        || tree.edge_count() != tree.node_count() - 1
+        || petgraph::algo::connected_components(tree) != 1
+    {
+        return Err("A nonempty tree is required.");
+    }
+    let max = tree.edge_count();
+    let mut vertices = HashSet::new();
+    for label in tree.node_weights() {
+        if *label > max {
+            return Err("Vertex labels must be in 0 through the number of edges.");
+        }
+        if !vertices.insert(*label) {
+            return Err("Vertex labels must be distinct.");
+        }
+    }
+    let mut edges = HashSet::new();
+    for edge in tree.edge_references() {
+        let value = tree[edge.source()].abs_diff(tree[edge.target()]);
+        if value == 0 || value > max {
+            return Err("Edge values must be in 1 through the number of edges.");
+        }
+        if !edges.insert(value) {
+            return Err("Edge values must be distinct.");
+        }
+    }
+    Ok(())
+}
+
+/// A branch outside the chosen spine, with its attachment vertex on the spine.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TreeLeg {
+    pub attachment: NodeIndex,
+    pub vertices: Vec<NodeIndex>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SpineAndLegs {
+    /// One longest path, in path order. Ties use vertex indices, never labels.
+    pub spine: Vec<NodeIndex>,
+    /// Each connected component after removing the spine is one leg.
+    pub legs: Vec<TreeLeg>,
+}
+
+/// Decomposes a nonempty tree using a diameter as the spine.
+/// Returns None for empty, disconnected, or cyclic graphs. Does not alter labels.
+pub fn find_spine_and_legs(tree: &Tree) -> Option<SpineAndLegs> {
+    use std::collections::{HashMap, VecDeque};
+    fn traverse(tree: &Tree, start: NodeIndex) -> (NodeIndex, HashMap<NodeIndex, NodeIndex>) {
+        let mut parents = HashMap::from([(start, start)]);
+        let mut queue = VecDeque::from([start]);
+        let mut farthest = start;
+        while let Some(node) = queue.pop_front() {
+            farthest = node;
+            let mut neighbors: Vec<_> = tree.neighbors(node).collect();
+            neighbors.sort_unstable_by_key(|node| node.index());
+            for neighbor in neighbors {
+                if let std::collections::hash_map::Entry::Vacant(entry) = parents.entry(neighbor) {
+                    entry.insert(node);
+                    queue.push_back(neighbor);
+                }
+            }
+        }
+        (farthest, parents)
+    }
+
+    let start = tree.node_indices().next()?;
+    if tree.edge_count() != tree.node_count() - 1 {
+        return None;
+    }
+    let (end, visited) = traverse(tree, start);
+    if visited.len() != tree.node_count() {
+        return None;
+    }
+    let (mut node, parents) = traverse(tree, end);
+    let mut spine = vec![node];
+    while node != end {
+        node = parents[&node];
+        spine.push(node);
+    }
+    let mut seen: HashSet<_> = spine.iter().copied().collect();
+    let mut legs = Vec::new();
+    for &attachment in &spine {
+        let mut neighbors: Vec<_> = tree.neighbors(attachment).collect();
+        neighbors.sort_unstable_by_key(|node| node.index());
+        for root in neighbors {
+            if !seen.insert(root) {
+                continue;
+            }
+            let mut vertices = vec![root];
+            let mut cursor = 0;
+            while cursor < vertices.len() {
+                let mut children: Vec<_> = tree.neighbors(vertices[cursor]).collect();
+                children.sort_unstable_by_key(|node| node.index());
+                for child in children {
+                    if seen.insert(child) {
+                        vertices.push(child);
+                    }
+                }
+                cursor += 1;
+            }
+            legs.push(TreeLeg {
+                attachment,
+                vertices,
+            });
+        }
+    }
+    Some(SpineAndLegs { spine, legs })
+}
+
 /// Counts unlabeled, unrooted trees using Otter's exact formula.
 /// Returns `None` if an intermediate calculation exceeds `u128`.
 /// There is no nonempty tree on zero vertices.
@@ -534,5 +647,83 @@ mod tests {
                 assert!(trees[..i].iter().all(|other| !is_isomorphic(tree, other)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod spine_tests {
+    use super::*;
+
+    #[test]
+    fn diameter_and_branches_cover_tree_without_changing_labels() {
+        let mut tree = Tree::new_undirected();
+        let nodes: Vec<_> = (0..8).map(|n| tree.add_node(n)).collect();
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 4), (2, 5), (5, 6), (2, 7)] {
+            tree.add_edge(nodes[a], nodes[b], 0);
+        }
+        let result = find_spine_and_legs(&tree).unwrap();
+        assert_eq!(result.spine.len(), 5);
+        assert_eq!(result.legs.len(), 2);
+        assert!(
+            result
+                .spine
+                .windows(2)
+                .all(|pair| tree.contains_edge(pair[0], pair[1]))
+        );
+        let mut covered = result.spine.clone();
+        for leg in &result.legs {
+            assert!(result.spine.contains(&leg.attachment));
+            assert!(tree.contains_edge(leg.attachment, leg.vertices[0]));
+            covered.extend(&leg.vertices);
+        }
+        assert_eq!(covered.len(), tree.node_count());
+        assert_eq!(
+            covered.iter().collect::<HashSet<_>>().len(),
+            tree.node_count()
+        );
+        for node in tree.node_indices() {
+            tree[node] = 0;
+        }
+        assert_eq!(find_spine_and_legs(&tree).unwrap(), result);
+    }
+
+    #[test]
+    fn handles_small_and_invalid_graphs() {
+        let mut tree = Tree::new_undirected();
+        assert!(find_spine_and_legs(&tree).is_none());
+        let a = tree.add_node(0);
+        assert_eq!(find_spine_and_legs(&tree).unwrap().spine, vec![a]);
+        let b = tree.add_node(1);
+        assert!(find_spine_and_legs(&tree).is_none());
+        tree.add_edge(a, b, 0);
+        assert!(find_spine_and_legs(&tree).unwrap().legs.is_empty());
+        tree.add_edge(a, b, 0);
+        assert!(find_spine_and_legs(&tree).is_none());
+    }
+}
+
+#[cfg(test)]
+mod graceful_tests {
+    use super::*;
+    #[test]
+    fn validates_labels_and_edge_differences() {
+        let mut tree = Tree::new_undirected();
+        assert!(validate_graceful_labeling(&tree).is_err());
+        let nodes: Vec<_> = [0, 3, 1, 2].into_iter().map(|n| tree.add_node(n)).collect();
+        for pair in nodes.windows(2) {
+            tree.add_edge(pair[0], pair[1], 0);
+        }
+        assert!(validate_graceful_labeling(&tree).is_ok());
+        for (index, node) in nodes.iter().enumerate() {
+            tree[*node] = index;
+        }
+        assert!(validate_graceful_labeling(&tree).is_err()); // repeated edge differences
+        tree[nodes[1]] = 0;
+        assert!(validate_graceful_labeling(&tree).is_err()); // duplicate vertex
+        tree[nodes[1]] = 9;
+        assert!(validate_graceful_labeling(&tree).is_err()); // out of range
+        let mut singleton = Tree::new_undirected();
+        singleton.add_node(0);
+        assert!(validate_graceful_labeling(&singleton).is_ok());
     }
 }
